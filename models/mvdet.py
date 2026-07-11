@@ -19,6 +19,8 @@ class MVDet(nn.Module):
                  rand_flip=False,
                  num_cameras=None,
                  num_ids=None,
+                 num_classes=None,
+                 bev_offset_dim=2,
                  latent_dim=512,
                  encoder_type='res18',
                  device=torch.device('cuda'),
@@ -62,18 +64,12 @@ class MVDet(nn.Module):
         else:
             self.encoder = Encoder_eff(self.feat2d_dim, version='b4')
 
-        if self.num_cameras is None:
-            self.world_conv = nn.Sequential(
-                nn.Conv3d(self.feat2d_dim, self.feat2d_dim, 3, padding=1),
-                nn.InstanceNorm3d(latent_dim), nn.ReLU(),
-                # nn.Conv3d(latent_dim, latent_dim, 3, padding=(1, 2, 2), dilation=(1, 2, 2)),
-            )
-        else:
-            self.world_feat = nn.Sequential(
-                nn.Conv2d(self.feat2d_dim * self.num_cameras, latent_dim, kernel_size=3, padding=1),
-                nn.InstanceNorm3d(latent_dim), nn.ReLU(),
-                nn.Conv2d(latent_dim, latent_dim, kernel_size=1),
-            )
+        world_feat_in_channels = self.feat2d_dim if self.num_cameras is None else self.feat2d_dim * self.num_cameras
+        self.world_feat = nn.Sequential(
+            nn.Conv2d(world_feat_in_channels, latent_dim, kernel_size=3, padding=1),
+            nn.InstanceNorm2d(latent_dim), nn.ReLU(),
+            nn.Conv2d(latent_dim, latent_dim, kernel_size=1),
+        )
 
         # self.cam_out = nn.Sequential(
         #     nn.Conv2d(latent_dim, self.feat2d_dim, 3, padding=1),
@@ -86,8 +82,9 @@ class MVDet(nn.Module):
 
         self.decoder = Decoder(
             in_channels=latent_dim,
-            n_classes=2,
+            n_classes=num_classes,
             n_ids=num_ids,
+            bev_offset_dim=bev_offset_dim,
             **kwargs
         )
 
@@ -159,7 +156,7 @@ class MVDet(nn.Module):
         cams_T_global_ = __p(cams_T_global)  # B*S,4,4
 
         global_T_cams_ = torch.inverse(cams_T_global_)  # B*S,4,4
-        ref_T_cams_ = torch.matmul(ref_T_global.repeat(S, 1, 1), global_T_cams_)  # B*S,4,4
+        ref_T_cams_ = torch.matmul(ref_T_global.repeat_interleave(S, dim=0), global_T_cams_)  # B*S,4,4
         cams_T_ref_ = torch.inverse(ref_T_cams_)  # B*S,4,4
 
         # --- RGB Encoder ---
@@ -199,8 +196,9 @@ class MVDet(nn.Module):
         if self.use_deformable:
             world_features = self.deformerable(world_features, pre_world_feat)
         elif self.num_cameras is None:
-            world_features = self.world_conv(world_features.permute(0, 2, 1, 3, 4))
-            world_features = self.world_feat(world_features.sum(2, keepdim=True))
+            mask = (torch.abs(world_features) > 0).float()
+            world_features = utils.basic.reduce_masked_mean(world_features, mask, dim=1)
+            world_features = self.world_feat(world_features)
         else:
             world_features = self.world_feat(world_features.view(B, S * self.feat2d_dim, self.Y, self.X))
 

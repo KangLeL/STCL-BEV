@@ -1,2 +1,2 @@
 from .pedestrian_datamodule import PedestrianDataModule
-
+from .synthehicle_datamodule import SynthehicleDataModule

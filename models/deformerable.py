@@ -63,7 +63,8 @@ class DeformTransWorldFeat(nn.Module):
         else:
             query = src_flatten
             lvl_pos_embed_flatten = (self.pos_embedding.to(x.device).flatten(2).transpose(1, 2).unsqueeze(1) +
-                                     self.lvl_embedding.view([B, N, 1, C])).view([B, N * H * W, C])
+                                     self.lvl_embedding.view([1, N, 1, C])).expand(B, N, H * W, C).contiguous().view(
+                [B, N * H * W, C])
         spatial_shapes = torch.as_tensor(np.array([[H, W]] * N), dtype=torch.long, device=x.device)
         level_start_index = torch.cat((spatial_shapes.new_zeros((1,)), spatial_shapes.prod(1).cumsum(0)[:-1]))
         valid_ratios = torch.ones([B, N, 2], device=x.device)

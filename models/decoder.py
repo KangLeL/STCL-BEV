@@ -16,8 +16,8 @@ from .gnn import GNN, GNN_GCD
 
 
 class Decoder(nn.Module):
-    def __init__(self, Y, X, in_channels, n_classes, n_ids, useGCD=False, fusion_type=None, use_GTE=False, gnn_type=None,
-                 gnn_layers=0):
+    def __init__(self, Y, X, in_channels, n_classes=None, n_ids=None, bev_offset_dim=2, useGCD=False,
+                 fusion_type=None, use_GTE=False, gnn_type=None, gnn_layers=0):
         super().__init__()
         backbone = torchvision.models.resnet18(weights=torchvision.models.ResNet18_Weights.DEFAULT)
         freeze_bn(backbone)
@@ -31,6 +31,9 @@ class Decoder(nn.Module):
 
         self.reid_feat = 64
         self.feat2d = 128
+        bev_center_channels = 1 if n_classes is None else n_classes
+        img_center_channels = 2 if n_classes is None else n_classes
+        n_ids = 2 if n_ids is None else n_ids
 
         shared_out_channels = in_channels
         self.up3_skip = UpsamplingConcat(256 + 128, 256)
@@ -44,13 +47,13 @@ class Decoder(nn.Module):
             nn.Conv2d(shared_out_channels, shared_out_channels, kernel_size=3, padding=1, bias=False),
             nn.InstanceNorm2d(shared_out_channels),
             nn.ReLU(inplace=True),
-            nn.Conv2d(shared_out_channels, 2, kernel_size=1, padding=0),
+            nn.Conv2d(shared_out_channels, bev_offset_dim, kernel_size=1, padding=0),
         )
         self.instance_center_head = nn.Sequential(
             nn.Conv2d(shared_out_channels, shared_out_channels, kernel_size=3, padding=1, bias=False),
             nn.InstanceNorm2d(shared_out_channels),
             nn.ReLU(inplace=True),
-            nn.Conv2d(shared_out_channels, 1, kernel_size=1, padding=0),
+            nn.Conv2d(shared_out_channels, bev_center_channels, kernel_size=1, padding=0),
         )
         self.instance_center_head[-1].bias.data.fill_(-2.19)
 
@@ -72,7 +75,7 @@ class Decoder(nn.Module):
             nn.Conv2d(self.feat2d, self.feat2d, kernel_size=3, padding=1, bias=False),
             nn.InstanceNorm2d(self.feat2d),
             nn.ReLU(inplace=True),
-            nn.Conv2d(self.feat2d, n_classes, kernel_size=1, padding=0),
+            nn.Conv2d(self.feat2d, img_center_channels, kernel_size=1, padding=0),
         )
         self.img_offset_head = nn.Sequential(
             nn.Conv2d(self.feat2d, self.feat2d, kernel_size=3, padding=1, bias=False),

@@ -10,10 +10,11 @@ from evaluation.mAP_nuscenes import NuscenesDetectionEvaluator
 from models import MVDet
 from models.loss import FocalLoss, compute_rot_loss
 from tracking.multitracker import JDETracker
+from tracking.motion_tracker import JDETracker as MotionTracker
 from utils import vox, basic, decode
 from utils.reidtool import IDManager
 from evaluation.mod import modMetricsCalculator
-from evaluation.mot_bev import mot_metrics_pedestrian
+from evaluation.mot_bev import mot_metrics, mot_metrics_pedestrian
 from evaluation.plot_heatmap import plot_heatmap
 from nuscenes.eval.common.config import config_factory
 import time
@@ -29,6 +30,9 @@ class WorldTrackModel(pl.LightningModule):
             bounds=(-75, 75, -75, 75, -1, 5),
             num_cameras=None,
             num_ids=None,
+            num_classes=None,
+            bev_offset_dim=2,
+            task='pedestrian',
             depth=(100, 2.0, 25),
             scene_centroid=(0.0, 0.0, 0.0),
             max_detections=60,
@@ -59,6 +63,12 @@ class WorldTrackModel(pl.LightningModule):
         self.max_detections = max_detections
         self.D, self.DMIN, self.DMAX = depth
         self.conf_threshold = conf_threshold
+        self.task = task
+        self.is_vehicle_task = task == 'vehicle'
+        if self.is_vehicle_task:
+            num_classes = 3 if num_classes is None else num_classes
+            bev_offset_dim = 4
+            num_ids = 2 if num_ids is None else num_ids
 
         # Loss
         self.center_loss_fn = FocalLoss()
@@ -73,12 +83,16 @@ class WorldTrackModel(pl.LightningModule):
         self.mota_frame_gt_list, self.mota_frame_pred_list = [], []
         self.mAP_gt_dict, self.mAP_pred_dict = {}, {}
         self.mAP_results_gt, self.mAP_results_pred = {}, {}
-        self.test_tracker = JDETracker(conf_thres=self.conf_threshold, gating_threshold=gating_threshold)
+        if self.is_vehicle_task:
+            self.test_tracker = MotionTracker(conf_thres=self.conf_threshold)
+        else:
+            self.test_tracker = JDETracker(conf_thres=self.conf_threshold, gating_threshold=gating_threshold)
 
         # Model
         if model_name == 'mvdet':
             self.model = MVDet(self.Y, self.Z, self.X, encoder_type=self.encoder_name,
-                               num_cameras=num_cameras, num_ids=num_ids, useGCD=useGCD, fusion_type=fusion_type,
+                               num_cameras=num_cameras, num_ids=num_ids, num_classes=num_classes,
+                               bev_offset_dim=bev_offset_dim, useGCD=useGCD, fusion_type=fusion_type,
                                use_GTE=use_GTE, gnn_type=gnn_type, gnn_layers=gnn_layers, use_deformable=use_deformable,
                                use_Temporal=use_Temporal, use_new_deformable=use_new_deformable,
                                max_history=max_history, use_early_fusion=use_early_fusion)
@@ -87,7 +101,7 @@ class WorldTrackModel(pl.LightningModule):
         else:
             raise ValueError(f'Unknown model name {self.model_name}')
 
-        self.id_head = torch.nn.Linear(self.model.decoder.reid_feat, num_ids)
+        self.id_head = None if self.is_vehicle_task else torch.nn.Linear(self.model.decoder.reid_feat, num_ids)
         self.scene_centroid = torch.tensor(scene_centroid, device=self.device).reshape([1, 3])
         self.vox_util = vox.VoxelUtil(self.Y, self.Z, self.X, scene_centroid=self.scene_centroid, bounds=self.bounds)
         self.save_hyperparameters()
@@ -120,7 +134,10 @@ class WorldTrackModel(pl.LightningModule):
                 self.load_state_dict(state_dict, strict=True)
 
         # 2. 冻结特定参数
-        if freeze_backbone:
+        if self.is_vehicle_task and freeze_backbone and max_history > 0:
+            for name, param in self.named_parameters():
+                param.requires_grad = 'new_fusion_temporal' in name
+        elif freeze_backbone:
             current_param = self.named_parameters()
             for name, param in current_param:
                 if 'new' in name or 'head' in name:
@@ -136,7 +153,7 @@ class WorldTrackModel(pl.LightningModule):
         ref_T_global: (B,4,4)
         vox_util: vox util object
         """
-        self.current_index = item['index']
+        self.current_index = item.get('index', item['frame'])
         # inputs = (
         #     item['img'],
         #     item['intrinsic'],
@@ -161,14 +178,17 @@ class WorldTrackModel(pl.LightningModule):
             cams_T_global=item['extrinsic'],
             vox_util=self.vox_util,
             ref_T_global=item['ref_T_global'],
-            history_imgs=item['history_imgs'],
-            history_intrins=item['history_intrins'],
-            history_extrins=item['history_extrins'],
+            history_imgs=item.get('history_imgs'),
+            history_intrins=item.get('history_intrins'),
+            history_extrins=item.get('history_extrins'),
             valid_bev=item['valid_bev'] if 'valid_bev' in item else None,
-            index=item['index']
+            index=self.current_index
         )
 
     def loss(self, target, output):
+        if self.is_vehicle_task:
+            return self.vehicle_loss(target, output)
+
         center_e = output['instance_center']
         offset_e = output['instance_offset']
         size_e = output['instance_size']
@@ -284,6 +304,80 @@ class WorldTrackModel(pl.LightningModule):
 
         return total_loss, loss_dict, stats_dict
 
+    def vehicle_loss(self, target, output):
+        center_e = output['instance_center']
+        offset_e = output['instance_offset']
+        size_e = output['instance_size']
+        rot_e = output['instance_rot']
+        center_img_e = output['img_center']
+
+        valid_g = target['valid_bev']
+        center_g = target['center_bev']
+        offset_g = target['offset_bev']
+
+        B, S = target['center_img'].shape[:2]
+        center_img_g = basic.pack_seqdim(target['center_img'], B)
+
+        center_loss = self.center_loss_fn(basic._sigmoid(center_e), center_g)
+        offset_loss = torch.abs(offset_e[:, :2] - offset_g[:, :2]).sum(dim=1, keepdim=True)
+        offset_loss = basic.reduce_masked_mean(offset_loss, valid_g)
+        tracking_loss = torch.nn.functional.smooth_l1_loss(
+            offset_e[:, 2:], offset_g[:, 2:], reduction='none').sum(dim=1, keepdim=True)
+        tracking_loss = basic.reduce_masked_mean(tracking_loss, valid_g)
+
+        size_g = target['size_bev']
+        rotbin_g = target['rotbin_bev']
+        rotres_g = target['rotres_bev']
+        size_loss = torch.abs(size_e - size_g).sum(dim=1, keepdim=True)
+        size_loss = basic.reduce_masked_mean(size_loss, valid_g)
+        rot_loss = compute_rot_loss(rot_e, rotbin_g, rotres_g, valid_g)
+
+        center_factor = 1 / torch.exp(self.model.center_weight)
+        center_loss_weight = center_factor * center_loss
+        center_uncertainty_loss = self.model.center_weight
+
+        offset_factor = 1 / torch.exp(self.model.offset_weight)
+        offset_loss_weight = offset_factor * offset_loss
+        offset_uncertainty_loss = self.model.offset_weight
+
+        size_factor = 1 / torch.exp(self.model.size_weight)
+        size_loss_weight = size_factor * size_loss
+        size_uncertainty_loss = self.model.size_weight
+
+        rot_factor = 1 / torch.exp(self.model.rot_weight)
+        rot_loss_weight = rot_factor * rot_loss
+        rot_uncertainty_loss = self.model.rot_weight
+
+        tracking_factor = 1 / torch.exp(self.model.offset_weight)
+        tracking_loss_weight = tracking_factor * tracking_loss
+
+        center_img_loss = self.center_loss_fn(basic._sigmoid(center_img_e), center_img_g) / S
+
+        loss_dict = {
+            'center_loss': 10 * center_loss,
+            'offset_loss': 10 * offset_loss,
+            'tracking_loss': tracking_loss,
+            'size_loss': size_loss,
+            'rot_loss': rot_loss,
+            'center_img': center_img_loss,
+        }
+        loss_weight_dict = {
+            'center_loss': 10 * center_loss_weight,
+            'offset_loss': 10 * offset_loss_weight,
+            'tracking_loss': tracking_loss_weight,
+            'size_loss': size_loss_weight,
+            'rot_loss': rot_loss_weight,
+            'center_img': center_img_loss,
+        }
+        stats_dict = {
+            'center_uncertainty_loss': center_uncertainty_loss,
+            'offset_uncertainty_loss': offset_uncertainty_loss,
+            'size_uncertainty_loss': size_uncertainty_loss,
+            'rot_uncertainty_loss': rot_uncertainty_loss,
+        }
+        total_loss = sum(loss_weight_dict.values()) + sum(stats_dict.values())
+        return total_loss, loss_dict, stats_dict
+
 
     def training_step(self, batch, batch_idx):
         item, target = batch
@@ -324,7 +418,8 @@ class WorldTrackModel(pl.LightningModule):
             self.plot_data(target, output, batch_idx)
 
         total_loss, loss_dict, _ = self.loss(target, output)
-        total_loss -= loss_dict['reid_class_loss']
+        if 'reid_class_loss' in loss_dict:
+            total_loss -= loss_dict['reid_class_loss']
 
         B = item['img'].shape[0]
         self.log('val_loss', total_loss, batch_size=B, sync_dist=True)
@@ -337,8 +432,55 @@ class WorldTrackModel(pl.LightningModule):
         self.total_samples = 0
         self.total_time = 0
 
+    def vehicle_test_step(self, batch, batch_idx):
+        if batch_idx > self.warmup:
+            start_time = time.time()
+
+        item, target = batch
+        output = self(item)
+
+        center_e = output['instance_center']
+        offset_e = output['instance_offset']
+        size_e = output['instance_size']
+        rot_e = output['instance_rot']
+
+        xy_e, xy_prev_e, scores_e, classes_e, sizes_e, rzs_e = decode.decoder_motion(
+            basic._sigmoid(center_e), offset_e, size_e, rz_e=rot_e, K=self.max_detections
+        )
+
+        mem_xyz = torch.cat((xy_e, torch.zeros_like(xy_e[..., 0:1])), dim=2)
+        ref_xy = self.vox_util.Mem2Ref(mem_xyz, self.Y, self.Z, self.X)[..., :2]
+
+        mem_xyz_prev = torch.cat((xy_prev_e, torch.zeros_like(xy_e[..., 0:1])), dim=2)
+        ref_xy_prev = self.vox_util.Mem2Ref(mem_xyz_prev, self.Y, self.Z, self.X)[..., :2]
+
+        for frame, grid_gt, xy, score in zip(item['frame'], item['grid_gt'], ref_xy, scores_e):
+            frame = int(frame.item())
+            valid = score > self.conf_threshold
+            self.moda_gt_list.extend([[frame, x.item(), y.item()] for x, y, _ in grid_gt[grid_gt.sum(1) != 0]])
+            self.moda_pred_list.extend([[frame, x.item(), y.item()] for x, y in xy[valid]])
+
+        for seq_num, frame, grid_gt, bev_det, bev_prev, score in (
+                zip(item['sequence_num'], item['frame'], item['grid_gt'], ref_xy.cpu(), ref_xy_prev.cpu(),
+                    scores_e.cpu())):
+            frame = int(frame.item())
+            output_stracks = self.test_tracker.update(bev_det, bev_prev, score)
+            self.mota_gt_list.extend([[seq_num.item(), frame, i.item(), -1, -1, -1, -1, 1, x.item(), y.item(), -1]
+                                      for x, y, i in grid_gt[grid_gt.sum(1) != 0]])
+            self.mota_pred_list.extend([[seq_num.item(), frame, s.track_id, -1, -1, -1, -1, s.score.item()]
+                                        + s.xy.tolist() + [-1]
+                                        for s in output_stracks])
+
+        if batch_idx > self.warmup:
+            end_time = time.time()
+            self.total_time += (end_time - start_time)
+            self.total_samples += item['img'].shape[0]
+
 
     def test_step(self, batch, batch_idx):
+        if self.is_vehicle_task:
+            return self.vehicle_test_step(batch, batch_idx)
+
         if batch_idx > self.warmup:
             start_time = time.time()
 
@@ -435,6 +577,22 @@ class WorldTrackModel(pl.LightningModule):
         self.log(f'detect/moda', moda)
         self.log(f'detect/modp', modp)
 
+        if self.is_vehicle_task:
+            scale = 1 if self.X == 150 else 0.025
+            pred_path = osp.join(log_dir, 'mota_pred.txt')
+            gt_path = osp.join(log_dir, 'mota_gt.txt')
+            np.savetxt(pred_path, np.array(self.mota_pred_list), '%f', delimiter=',')
+            np.savetxt(gt_path, np.array(self.mota_gt_list), '%f', delimiter=',')
+            summary = mot_metrics(osp.abspath(pred_path), osp.abspath(gt_path), scale)
+            summary = summary.loc['OVERALL']
+            for key, value in summary.to_dict().items():
+                if value >= 1 and key[:3] != 'num':
+                    value /= summary.to_dict()['num_unique_objects']
+                value = value * 100 if value < 1 else value
+                value = 100 - value if key == 'motp' else value
+                self.log(f'track/{key}', value)
+            return
+
         # mota
         pred_path = osp.join(log_dir, 'mota_pred.txt')
         gt_path = osp.join(log_dir, 'mota_gt.txt')
@@ -470,8 +628,14 @@ class WorldTrackModel(pl.LightningModule):
         # save plots to tensorboard in eval loop
         writer = self.logger.experiment
         fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 8))
-        ax1.imshow(center_g[0].sigmoid().squeeze().cpu().numpy(), cmap='hot', interpolation='nearest')
-        ax2.imshow(center_e[0].sigmoid().squeeze().cpu().numpy(), cmap='hot', interpolation='nearest')
+        center_g_plot = center_g[0]
+        center_e_plot = center_e[0]
+        if center_g_plot.ndim == 3:
+            center_g_plot = center_g_plot.amax(0)
+        if center_e_plot.ndim == 3:
+            center_e_plot = center_e_plot.amax(0)
+        ax1.imshow(center_g_plot.sigmoid().squeeze().cpu().numpy(), cmap='hot', interpolation='nearest')
+        ax2.imshow(center_e_plot.sigmoid().squeeze().cpu().numpy(), cmap='hot', interpolation='nearest')
         ax1.set_title('center_g')
         ax2.set_title('center_e')
         plt.tight_layout()
@@ -479,7 +643,8 @@ class WorldTrackModel(pl.LightningModule):
         plt.close(fig)
 
     def configure_optimizers(self):
-        optimizer = torch.optim.Adam(self.parameters(), lr=self.learning_rate)
+        trainable_params = [p for p in self.parameters() if p.requires_grad]
+        optimizer = torch.optim.Adam(trainable_params, lr=self.learning_rate)
         scheduler = torch.optim.lr_scheduler.OneCycleLR(
             optimizer, max_lr=self.learning_rate, total_steps=self.trainer.estimated_stepping_batches
         )
