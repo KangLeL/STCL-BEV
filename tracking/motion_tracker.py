@@ -130,6 +130,8 @@ class STrack(BaseTrack):
             self.mean, self.covariance, new_track.xy
         )
 
+        self._xy = new_track._xy
+        self._xy_prev = new_track._xy_prev
         # self.update_features(new_track.curr_feat)
         self.tracklet_len = 0
         self.state = TrackState.Tracked
@@ -150,6 +152,8 @@ class STrack(BaseTrack):
         self.tracklet_len += 1
 
         self.mean, self.covariance = self.kalman_filter.update(self.mean, self.covariance, new_track.xy)
+        self._xy = new_track._xy
+        self._xy_prev = new_track._xy_prev
         self.state = TrackState.Tracked
         self.is_activated = True
 
@@ -195,6 +199,7 @@ class JDETracker:
         remain_inds = score > self.det_thresh - 0.1
         dets = dets[remain_inds]
         dets_prev = dets_prev[remain_inds]
+        score = score[remain_inds]
         # id_feature = id_feature[remain_inds]
 
         if len(dets) > 0:
@@ -215,14 +220,13 @@ class JDETracker:
 
         ''' Step 2:association'''
         strack_pool = joint_stracks(tracked_stracks, self.lost_stracks)
-        # Predict the current location with KF
+        strack_pool_xy_prev = as_numpy_xy_list([track.xy for track in strack_pool])
         STrack.multi_predict(strack_pool)
 
-        strack_pool_xy = as_numpy_xy_list([track.xy for track in strack_pool])
         detections_xy_prev = as_numpy_xy_list([det.xy_prev for det in detections])
 
-        dists = matching.center_distance(strack_pool_xy, detections_xy_prev)
-        matches, u_track, u_detection = matching.linear_assignment(dists, thresh=75)
+        dists = matching.center_distance(strack_pool_xy_prev, detections_xy_prev)
+        matches, u_track, u_detection = matching.linear_assignment(dists, thresh=10)
 
         for itracked, idet in matches:
             track = strack_pool[itracked]
@@ -234,19 +238,37 @@ class JDETracker:
                 track.re_activate(det, self.frame_id, new_id=False)
                 refind_stracks.append(track)
 
+        ''' Step 3: fallback association with Kalman-predicted current centers'''
+        remaining_tracks = [strack_pool[i] for i in u_track]
+        remaining_detections = [detections[i] for i in u_detection]
+        remaining_track_xy = as_numpy_xy_list([track.xy for track in remaining_tracks])
+        remaining_detection_xy = as_numpy_xy_list([det.xy for det in remaining_detections])
+        dists = matching.center_distance(remaining_track_xy, remaining_detection_xy)
+        matches, u_track, u_detection = matching.linear_assignment(dists, thresh=20)
+
+        for itracked, idet in matches:
+            track = remaining_tracks[itracked]
+            det = remaining_detections[idet]
+            if track.state == TrackState.Tracked:
+                track.update(det, self.frame_id)
+                activated_starcks.append(track)
+            else:
+                track.re_activate(det, self.frame_id, new_id=False)
+                refind_stracks.append(track)
+
         for it in u_track:
-            track = strack_pool[it]
+            track = remaining_tracks[it]
             if not track.state == TrackState.Lost:
                 track.mark_lost()
                 lost_stracks.append(track)
 
         '''Deal with unconfirmed tracks, usually tracks with only one beginning frame'''
-        detections = [detections[i] for i in u_detection]
+        detections = [remaining_detections[i] for i in u_detection]
         detections_xy = as_numpy_xy_list([det.xy_prev for det in detections])
         unconfirmed_xy = as_numpy_xy_list([track.xy for track in unconfirmed])
         # dists = matching.iou_distance(unconfirmed, detections)
         dists = matching.center_distance(unconfirmed_xy, detections_xy)
-        matches, u_unconfirmed, u_detection = matching.linear_assignment(dists, thresh=100)
+        matches, u_unconfirmed, u_detection = matching.linear_assignment(dists, thresh=20)
         for itracked, idet in matches:
             unconfirmed[itracked].update(detections[idet], self.frame_id)
             activated_starcks.append(unconfirmed[itracked])
@@ -314,7 +336,7 @@ def sub_stracks(tlista, tlistb):
 
 
 def remove_duplicate_stracks(stracksa, stracksb):
-    track_a = as_numpy_xy_list([t.xy_prev for t in stracksa])
+    track_a = as_numpy_xy_list([t.xy for t in stracksa])
     track_b = as_numpy_xy_list([t.xy for t in stracksb])
     pdist = matching.center_distance(track_a, track_b)
     pairs = np.where(pdist < 6)

@@ -16,6 +16,8 @@ class SynthehicleDataModule(pl.LightningDataModule):
             resolution=None,
             bounds=None,
             test_split='test',
+            use_grid_mask=False,
+            num_train_cams=5,
             accumulate_grad_batches=8,
     ):
         super().__init__()
@@ -23,6 +25,8 @@ class SynthehicleDataModule(pl.LightningDataModule):
         self.batch_size = batch_size
         self.num_workers = num_workers
         self.test_split = test_split
+        self.use_grid_mask = use_grid_mask
+        self.num_train_cams = num_train_cams
 
         self.resolution = resolution
         self.bounds = bounds
@@ -40,6 +44,8 @@ class SynthehicleDataModule(pl.LightningDataModule):
                 split='train',
                 resolution=self.resolution,
                 bounds=self.bounds,
+                use_grid_mask=self.use_grid_mask,
+                num_train_cams=self.num_train_cams,
             )
         if stage == 'fit' or stage == 'validate':
             self.data_val = SynthehicleDataset(
@@ -48,6 +54,8 @@ class SynthehicleDataModule(pl.LightningDataModule):
                 split='val',
                 resolution=self.resolution,
                 bounds=self.bounds,
+                use_grid_mask=self.use_grid_mask,
+                num_train_cams=self.num_train_cams,
             )
         if stage == 'test':
             self.data_test = SynthehicleDataset(
@@ -55,6 +63,8 @@ class SynthehicleDataModule(pl.LightningDataModule):
                 split=self.test_split,
                 resolution=self.resolution,
                 bounds=self.bounds,
+                use_grid_mask=self.use_grid_mask,
+                num_train_cams=self.num_train_cams,
             )
 
     def train_dataloader(self):

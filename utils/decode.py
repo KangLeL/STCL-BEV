@@ -77,29 +77,30 @@ def decoder_motion(center_e, offset_e, size_e, rz_e=None, K=60):
 
     topk_scores, topk_inds = torch.topk(center_e.view(batch, cat, -1), K)
     topk_inds = topk_inds % (height * width)
-    ys = (topk_inds / width).int().float()
-    xs = (topk_inds % width).int().float()
+    topk_ys = (topk_inds / width).int().float()
+    topk_xs = (topk_inds % width).int().float()
 
     scores, topk_ind = torch.topk(topk_scores.view(batch, -1), K)
-    clses = (topk_ind / K).int()
+    clses = (topk_ind // K).int()
+    topk_inds = _gather_feat(topk_inds.view(batch, -1, 1), topk_ind).view(batch, K)
 
-    offset = _transpose_and_gather_feat(offset_e, topk_ind)
-    size = _transpose_and_gather_feat(size_e, topk_ind)
+    offset = _transpose_and_gather_feat(offset_e, topk_inds)
+    size = _transpose_and_gather_feat(size_e, topk_inds)
     if rz_e is not None:
-        rz = _transpose_and_gather_feat(rz_e, topk_ind)
+        rz = _transpose_and_gather_feat(rz_e, topk_inds)
         rz = torch.stack([get_alpha(r) for r in rz])
     else:
         rz = torch.zeros_like(scores)
 
-    ys = _gather_feat(ys.view(batch, -1, 1), topk_ind).view(batch, K)
-    xs = _gather_feat(xs.view(batch, -1, 1), topk_ind).view(batch, K)
+    ys = _gather_feat(topk_ys.view(batch, -1, 1), topk_ind).view(batch, K)
+    xs = _gather_feat(topk_xs.view(batch, -1, 1), topk_ind).view(batch, K)
 
     xs = xs.view(batch, K, 1) + offset[:, :, 0:1]
     ys = ys.view(batch, K, 1) + offset[:, :, 1:2]
     xy = torch.cat((xs, ys), dim=2)
 
-    xs_prev = xs.view(batch, K, 1) + offset[:, :, 2:3]
-    ys_prev = ys.view(batch, K, 1) + offset[:, :, 3:4]
+    xs_prev = xs.view(batch, K, 1) - offset[:, :, 2:3]
+    ys_prev = ys.view(batch, K, 1) - offset[:, :, 3:4]
     xy_prev = torch.cat((xs_prev, ys_prev), dim=2)
 
     return xy.detach(), xy_prev.detach(), scores.detach(), clses.detach(), size.detach(), rz.detach()

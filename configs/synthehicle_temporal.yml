@@ -3,26 +3,29 @@ data:
   init_args:
     data_dir: "/root/autodl-tmp/hukangle/earlybird/EarlyBird/datasets/datasets/synthehicle"
     batch_size: 1
-    num_workers: 16
+    num_workers: 8
+    use_grid_mask: false
+    num_train_cams: 8
     test_split: "val"
 model:
   task: vehicle
   resolution: [150, 4, 150]  # Y,Z,X
   bounds: [-75, 75, -75, 75, 0, 2]  # xmin,xmax,ymin,ymax,zmin,zmax
   depth: [32, 0, 96]
-  learning_rate: 1e-4
+  learning_rate: 1e-3
   encoder_name: res50
   num_classes: 3
   bev_offset_dim: 4
-  num_cameras: 5
+  num_cameras: 8
   num_ids: 2
   use_deformable: true
+  deformable_dim: 128
   use_Temporal: false
   use_new_deformable: false
   use_pre_id_feat: false
-  pretrained_weights: null
+  pretrained_weights: /root/autodl-tmp/hukangle/earlybird/EarlyBird/lightning_logs/version_64/checkpoints/last.ckpt
   strict_load: false
-  max_history: 2
+  max_history: 5
   freeze_backbone: true
 trainer:
   accelerator: gpu
@@ -30,5 +33,5 @@ trainer:
   max_epochs: 4
   accumulate_grad_batches: 8
   gradient_clip_val: 0.5
-  check_val_every_n_epoch: 1
-  log_every_n_steps: 5
+  check_val_every_n_epoch: 4
+  log_every_n_steps: 500

@@ -1,11 +1,15 @@
 import os.path as osp
+import copy
+import sys
 
 import torch
 import lightning as pl
 import matplotlib.pyplot as plt
 import numpy as np
 import json
+from kornia.geometry.transform.imgwarp import warp_perspective
 from pytorch_metric_learning.losses import SupConLoss
+from torchvision.utils import make_grid
 from evaluation.mAP_nuscenes import NuscenesDetectionEvaluator
 from models import MVDet
 from models.loss import FocalLoss, compute_rot_loss
@@ -18,6 +22,93 @@ from evaluation.mot_bev import mot_metrics, mot_metrics_pedestrian
 from evaluation.plot_heatmap import plot_heatmap
 from nuscenes.eval.common.config import config_factory
 import time
+
+
+def _log_dir_from_cli_args():
+    args = sys.argv[1:]
+    for option in ('--ckpt_path', '--ckpt', '--config', '-c'):
+        option_prefix = f'{option}='
+        for idx, arg in enumerate(args):
+            path = None
+            if arg == option and idx + 1 < len(args):
+                path = args[idx + 1]
+            elif arg.startswith(option_prefix):
+                path = arg[len(option_prefix):]
+            if path is None:
+                continue
+
+            path = osp.normpath(path)
+            if osp.basename(path) == 'last.ckpt':
+                path = osp.dirname(path)
+            if osp.basename(path) == 'checkpoints':
+                path = osp.dirname(path)
+            if osp.basename(path) == 'config.yaml':
+                path = osp.dirname(path)
+            if osp.basename(path).startswith('version_'):
+                return path
+
+    return None
+
+
+_PRINTED_LOG_DIRS = set()
+
+
+def _print_log_dir_name(trainer=None, logger=None, log_dir=None):
+    candidates = []
+
+    if log_dir is None:
+        log_dir = _log_dir_from_cli_args()
+    candidates.append(log_dir)
+
+    if trainer is not None:
+        candidates.append(getattr(trainer, 'log_dir', None))
+        candidates.append(getattr(trainer, 'logger', None))
+        candidates.extend(getattr(trainer, 'loggers', []))
+
+    candidates.append(logger)
+
+    for candidate in candidates:
+        if candidate is None:
+            continue
+
+        if isinstance(candidate, str) or hasattr(candidate, '__fspath__'):
+            candidate_log_dir = candidate
+        else:
+            candidate_log_dir = getattr(candidate, 'log_dir', None)
+        if candidate_log_dir is None:
+            continue
+
+        candidate_log_dir = osp.normpath(str(candidate_log_dir))
+        if candidate_log_dir in _PRINTED_LOG_DIRS:
+            return
+
+        _PRINTED_LOG_DIRS.add(candidate_log_dir)
+        print(f"Log folder: {osp.basename(candidate_log_dir)}", flush=True)
+        return
+
+
+class LogDirNamePrinter(pl.Callback):
+    def __init__(self):
+        super().__init__()
+        self._printed_log_dirs = set()
+
+    def _print_log_dir_name(self, trainer=None, log_dir=None):
+        _print_log_dir_name(trainer=trainer, log_dir=log_dir)
+
+    def setup(self, trainer, pl_module, stage=None):
+        self._print_log_dir_name(trainer)
+
+    def on_fit_start(self, trainer, pl_module):
+        self._print_log_dir_name(trainer)
+
+    def on_validation_start(self, trainer, pl_module):
+        self._print_log_dir_name(trainer)
+
+    def on_test_start(self, trainer, pl_module):
+        self._print_log_dir_name(trainer)
+
+    def on_predict_start(self, trainer, pl_module):
+        self._print_log_dir_name(trainer)
 
 
 class WorldTrackModel(pl.LightningModule):
@@ -44,6 +135,7 @@ class WorldTrackModel(pl.LightningModule):
             gnn_type=None,
             gnn_layers=0,
             use_deformable=False,
+            deformable_dim=128,
             use_Temporal=False,
             use_new_deformable=False,
             use_pre_id_feat=False,
@@ -63,6 +155,7 @@ class WorldTrackModel(pl.LightningModule):
         self.max_detections = max_detections
         self.D, self.DMIN, self.DMAX = depth
         self.conf_threshold = conf_threshold
+        self.gating_threshold = gating_threshold
         self.task = task
         self.is_vehicle_task = task == 'vehicle'
         if self.is_vehicle_task:
@@ -83,10 +176,9 @@ class WorldTrackModel(pl.LightningModule):
         self.mota_frame_gt_list, self.mota_frame_pred_list = [], []
         self.mAP_gt_dict, self.mAP_pred_dict = {}, {}
         self.mAP_results_gt, self.mAP_results_pred = {}, {}
-        if self.is_vehicle_task:
-            self.test_tracker = MotionTracker(conf_thres=self.conf_threshold)
-        else:
-            self.test_tracker = JDETracker(conf_thres=self.conf_threshold, gating_threshold=gating_threshold)
+        self.test_tracker = None
+        self._last_test_sequence_num = None
+        self._reset_test_tracker()
 
         # Model
         if model_name == 'mvdet':
@@ -94,7 +186,8 @@ class WorldTrackModel(pl.LightningModule):
                                num_cameras=num_cameras, num_ids=num_ids, num_classes=num_classes,
                                bev_offset_dim=bev_offset_dim, useGCD=useGCD, fusion_type=fusion_type,
                                use_GTE=use_GTE, gnn_type=gnn_type, gnn_layers=gnn_layers, use_deformable=use_deformable,
-                               use_Temporal=use_Temporal, use_new_deformable=use_new_deformable,
+                               deformable_dim=deformable_dim, use_Temporal=use_Temporal,
+                               use_new_deformable=use_new_deformable,
                                max_history=max_history, use_early_fusion=use_early_fusion)
 
 
@@ -111,6 +204,7 @@ class WorldTrackModel(pl.LightningModule):
         # self.pre_id_target = None
         self.pre_index = -2
         self.current_index = None
+        self._last_projection_log_step = None
 
         # 加载预训练权重（非严格模式）
         if pretrained_weights:
@@ -143,6 +237,12 @@ class WorldTrackModel(pl.LightningModule):
                 if 'new' in name or 'head' in name:
                     continue
                 param.requires_grad = False
+
+    def _reset_test_tracker(self):
+        if self.is_vehicle_task:
+            self.test_tracker = MotionTracker(conf_thres=self.conf_threshold)
+        else:
+            self.test_tracker = JDETracker(conf_thres=self.conf_threshold, gating_threshold=self.gating_threshold)
 
     def forward(self, item):
         """
@@ -396,15 +496,76 @@ class WorldTrackModel(pl.LightningModule):
         for key, value in stats_dict.items():
             self.log(f'stats/{key}', value, batch_size=B)
 
+        self.log_projected_cameras(item)
+
         return total_loss
 
+    def _print_current_log_dir_name(self):
+        trainer = getattr(self, 'trainer', None)
+        if trainer is not None and not trainer.is_global_zero:
+            return
+        _print_log_dir_name(trainer=trainer, logger=getattr(self, 'logger', None))
+
+    def on_fit_start(self) -> None:
+        self._print_current_log_dir_name()
+
+    def on_train_start(self) -> None:
+        self._print_current_log_dir_name()
+
     def on_train_epoch_start(self) -> None:
+        self._print_current_log_dir_name()
         self.model.reset()
         self.pre_valid_bev = None
 
     def on_validation_epoch_start(self) -> None:
+        self._print_current_log_dir_name()
         self.model.reset()
         self.pre_valid_bev = None
+
+    @torch.no_grad()
+    def log_projected_cameras(self, item):
+        step = int(self.global_step)
+        if self.current_epoch != 0 or step % 1000 != 0:
+            return
+        if self._last_projection_log_step == step:
+            return
+        if self.trainer is not None and not self.trainer.is_global_zero:
+            return
+        if self.logger is None or not hasattr(self.logger, 'experiment'):
+            return
+
+        rgb_cams = item['img'][:1].detach()
+        pix_T_cams = item['intrinsic'][:1].detach()
+        cams_T_global = item['extrinsic'][:1].detach()
+        ref_T_global = item['ref_T_global'][:1].detach()
+
+        B, S, C, H, W = rgb_cams.shape
+        rgb_cams_ = basic.pack_seqdim(rgb_cams, B)
+        pix_T_cams_ = basic.pack_seqdim(pix_T_cams, B)
+        cams_T_global_ = basic.pack_seqdim(cams_T_global, B)
+
+        global_T_cams_ = torch.inverse(cams_T_global_)
+        ref_T_cams_ = torch.matmul(ref_T_global.repeat(S, 1, 1), global_T_cams_)
+        cams_T_ref_ = torch.inverse(ref_T_cams_)
+
+        pix_T_ref_ = torch.matmul(pix_T_cams_[:, :3, :3], cams_T_ref_[:, :3, [0, 1, 3]])
+        ref_T_mem = self.vox_util.get_ref_T_mem(B, self.Y, self.Z, self.X)
+        ref_T_mem = ref_T_mem[0, [0, 1, 3]][:, [0, 1, 3]]
+        pix_T_mem_ = torch.matmul(pix_T_ref_, ref_T_mem)
+        mem_T_pix = torch.inverse(pix_T_mem_)
+
+        bev_imgs = warp_perspective(rgb_cams_, mem_T_pix, (self.Y, self.X), align_corners=False).clamp(0, 1)
+        coverage = (bev_imgs.abs().sum(dim=1, keepdim=True) > 0.02).float()
+        coverage_sum = coverage.view(B, S, 1, self.Y, self.X)[0].sum(dim=0)
+        coverage_sum = coverage_sum / max(float(S), 1.0)
+
+        camera_grid = make_grid(bev_imgs, nrow=S, normalize=False)
+        coverage_rgb = coverage_sum.repeat(3, 1, 1).clamp(0, 1)
+
+        writer = self.logger.experiment
+        writer.add_image('projection/cameras_bev', camera_grid.cpu(), step)
+        writer.add_image('projection/coverage', coverage_rgb.cpu(), step)
+        self._last_projection_log_step = step
 
     def validation_step(self, batch, batch_idx):
         item, target = batch
@@ -428,15 +589,118 @@ class WorldTrackModel(pl.LightningModule):
         return total_loss
 
     def on_test_start(self) -> None:
+        self._print_current_log_dir_name()
+        self._reset_test_tracker()
+        self._last_test_sequence_num = None
+        self.model.reset()
+        self.pre_valid_bev = None
+        self.moda_gt_list, self.moda_pred_list = [], []
+        self.mota_gt_list, self.mota_pred_list = [], []
+        self.mota_frame_gt_list, self.mota_frame_pred_list = [], []
+        self.mAP_gt_dict, self.mAP_pred_dict = {}, {}
+        self.mAP_results_gt, self.mAP_results_pred = {}, {}
         self.warmup = 20
         self.total_samples = 0
         self.total_time = 0
+        self.profiled_flops = None
+        self.profiled_params = sum(p.numel() for p in self.model.parameters())
+        self.profiled_trainable_params = sum(p.numel() for p in self.model.parameters() if p.requires_grad)
+        self.profile_done = False
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+
+    def _profile_model_once(self, item):
+        if self.profile_done:
+            return
+        self.profile_done = True
+        try:
+            from thop import profile
+        except ImportError:
+            print("THOP is not installed; skipping FLOPs profiling. Install thop to report efficiency/flops_g.")
+            return
+
+        class _ProfileWrapper(torch.nn.Module):
+            def __init__(self, model, vox_util):
+                super().__init__()
+                self.model = model
+                self.vox_util = vox_util
+
+            def forward(self, rgb_cams, pix_T_cams, cams_T_global, ref_T_global,
+                        history_imgs=None, history_intrins=None, history_extrins=None,
+                        valid_bev=None, index=None):
+                return self.model(
+                    rgb_cams=rgb_cams,
+                    pix_T_cams=pix_T_cams,
+                    cams_T_global=cams_T_global,
+                    vox_util=self.vox_util,
+                    ref_T_global=ref_T_global,
+                    history_imgs=history_imgs,
+                    history_intrins=history_intrins,
+                    history_extrins=history_extrins,
+                    valid_bev=valid_bev,
+                    index=index
+                )
+
+        was_training = self.model.training
+        profile_model = copy.deepcopy(self.model).eval()
+        wrapper = _ProfileWrapper(profile_model, self.vox_util).to(self.device)
+        inputs = (
+            item['img'],
+            item['intrinsic'],
+            item['extrinsic'],
+            item['ref_T_global'],
+            item.get('history_imgs'),
+            item.get('history_intrins'),
+            item.get('history_extrins'),
+            item['valid_bev'] if 'valid_bev' in item else None,
+            item.get('index', item['frame'])
+        )
+        try:
+            with torch.no_grad():
+                flops, params = profile(wrapper, inputs=inputs, verbose=False)
+            self.profiled_flops = flops
+            self.profiled_params = params
+            print(f"FLOPs: {flops / 1e9:.2f} GFLOPs")
+            print(f"Params: {params / 1e6:.2f} M")
+        except Exception as exc:
+            print(f"Skipping FLOPs profiling because THOP failed: {exc}")
+        finally:
+            del wrapper
+            del profile_model
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+                torch.cuda.reset_peak_memory_stats()
+            if was_training:
+                self.model.train()
+
+    def _start_test_timer(self, batch_idx):
+        if batch_idx <= self.warmup:
+            return None
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        return time.perf_counter()
+
+    def _stop_test_timer(self, start_time, batch_size):
+        if start_time is None:
+            return
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        self.total_time += time.perf_counter() - start_time
+        self.total_samples += batch_size
 
     def vehicle_test_step(self, batch, batch_idx):
-        if batch_idx > self.warmup:
-            start_time = time.time()
-
         item, target = batch
+        current_seq = int(item['sequence_num'].flatten()[0].item())
+        if self._last_test_sequence_num is None or current_seq != self._last_test_sequence_num:
+            self._reset_test_tracker()
+            self.model.reset()
+            self.pre_valid_bev = None
+            self._last_test_sequence_num = current_seq
+        if 'valid_bev' not in item and 'valid_bev' in target:
+            item['valid_bev'] = target['valid_bev']
+        self._profile_model_once(item)
+
+        start_time = self._start_test_timer(batch_idx)
         output = self(item)
 
         center_e = output['instance_center']
@@ -463,30 +727,30 @@ class WorldTrackModel(pl.LightningModule):
         for seq_num, frame, grid_gt, bev_det, bev_prev, score in (
                 zip(item['sequence_num'], item['frame'], item['grid_gt'], ref_xy.cpu(), ref_xy_prev.cpu(),
                     scores_e.cpu())):
+            seq = int(seq_num.item())
+            if self._last_test_sequence_num is None or seq != self._last_test_sequence_num:
+                self._reset_test_tracker()
+                self._last_test_sequence_num = seq
             frame = int(frame.item())
             output_stracks = self.test_tracker.update(bev_det, bev_prev, score)
-            self.mota_gt_list.extend([[seq_num.item(), frame, i.item(), -1, -1, -1, -1, 1, x.item(), y.item(), -1]
+            self.mota_gt_list.extend([[seq, frame, i.item(), -1, -1, -1, -1, 1, x.item(), y.item(), -1]
                                       for x, y, i in grid_gt[grid_gt.sum(1) != 0]])
-            self.mota_pred_list.extend([[seq_num.item(), frame, s.track_id, -1, -1, -1, -1, s.score.item()]
+            self.mota_pred_list.extend([[seq, frame, s.track_id, -1, -1, -1, -1, s.score.item()]
                                         + s.xy.tolist() + [-1]
                                         for s in output_stracks])
 
-        if batch_idx > self.warmup:
-            end_time = time.time()
-            self.total_time += (end_time - start_time)
-            self.total_samples += item['img'].shape[0]
-
+        self._stop_test_timer(start_time, item['img'].shape[0])
 
     def test_step(self, batch, batch_idx):
         if self.is_vehicle_task:
             return self.vehicle_test_step(batch, batch_idx)
 
-        if batch_idx > self.warmup:
-            start_time = time.time()
-
         visual = False
         item, target = batch
         item['valid_bev'] = self.pre_valid_bev
+        self._profile_model_once(item)
+
+        start_time = self._start_test_timer(batch_idx)
         output = self(item)
 
         ref_T_global = item['ref_T_global']
@@ -557,13 +821,23 @@ class WorldTrackModel(pl.LightningModule):
                                     'detection_name': 'pedestrian', 'detection_score': 1,
                                     'attribute_name': ''}
                 self.mAP_results_gt[str(frame)].append(sample_result_gt)
-        if batch_idx > self.warmup:
-            end_time = time.time()
-            self.total_time += (end_time - start_time)
-            self.total_samples += item['img'].shape[0]
+        self._stop_test_timer(start_time, item['img'].shape[0])
     def on_test_epoch_end(self):
         fps = self.total_samples / self.total_time if self.total_time > 0 else 0
+        latency_ms = 1000.0 / fps if fps > 0 else 0
         print(f"FPS: {fps:.2f}")
+        print(f"Latency: {latency_ms:.2f} ms/sample")
+        print(f"Params: {self.profiled_params / 1e6:.2f} M")
+        self.log('efficiency/fps', fps)
+        self.log('efficiency/latency_ms', latency_ms)
+        self.log('efficiency/params_m', self.profiled_params / 1e6)
+        self.log('efficiency/trainable_params_m', self.profiled_trainable_params / 1e6)
+        if self.profiled_flops is not None:
+            self.log('efficiency/flops_g', self.profiled_flops / 1e9)
+        if torch.cuda.is_available():
+            peak_memory_gb = torch.cuda.max_memory_allocated() / (1024 ** 3)
+            print(f"Peak memory: {peak_memory_gb:.2f} GB")
+            self.log('efficiency/peak_memory_gb', peak_memory_gb)
 
         log_dir = self.trainer.log_dir if self.trainer.log_dir is not None else '../data/cache'
         # moda & modp
@@ -664,6 +938,12 @@ if __name__ == '__main__':
         def add_arguments_to_parser(self, parser):
             parser.link_arguments("model.resolution", "data.init_args.resolution")
             parser.link_arguments("model.bounds", "data.init_args.bounds")
+
+        def after_instantiate_classes(self):
+            super().after_instantiate_classes()
+            log_dir_name_printer = LogDirNamePrinter()
+            log_dir_name_printer._print_log_dir_name()
+            self.trainer.callbacks.append(log_dir_name_printer)
 
 
     cli = MyLightningCLI(WorldTrackModel)

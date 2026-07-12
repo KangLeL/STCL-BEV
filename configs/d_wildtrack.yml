@@ -20,6 +20,7 @@ model:
   gnn_type: null # 废弃
   gnn_layers: 0 # 废弃
   use_deformable: True # 是否使用可变形注意力, 如果为False，则使用卷积融合
+  deformable_dim: 128
   use_Temporal: False # 废弃
   use_new_deformable: False # 默认使用False
   use_early_fusion: False # 默认使用False

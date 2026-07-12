@@ -25,6 +25,7 @@ class MVDet(nn.Module):
                  encoder_type='res18',
                  device=torch.device('cuda'),
                  use_deformable=False,
+                 deformable_dim=128,
                  use_Temporal=False,
                  use_new_deformable=False,
                  max_history=0,
@@ -38,7 +39,7 @@ class MVDet(nn.Module):
         self.rand_flip = rand_flip
 
         if use_deformable:
-            latent_dim = 128
+            latent_dim = deformable_dim
 
         self.latent_dim = latent_dim
         self.encoder_type = encoder_type

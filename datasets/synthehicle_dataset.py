@@ -4,6 +4,7 @@ import os.path as osp
 from typing import Any
 import numpy as np
 import torch
+import cv2
 from PIL import Image
 from torchvision.datasets import VisionDataset
 from torchvision.transforms import functional as F
@@ -23,6 +24,7 @@ class SynthehicleDataset(VisionDataset):
             final_dim: tuple = (432, 768),
             resize_lim: list = (0.8, 1.2),
             is_train: bool = False,
+            use_grid_mask: bool = False,
     ) -> None:
         super().__init__(root)
         self.root = root
@@ -32,6 +34,7 @@ class SynthehicleDataset(VisionDataset):
         self.bounds = bounds
         self.final_dim = final_dim
         self.data_aug_conf = {'final_dim': final_dim, 'resize_lim': resize_lim}
+        self.gridMask = use_grid_mask and self.is_train
         self.max_objects = max_objects
         self.num_train_cams = num_train_cams
         self.img_downsample = 4
@@ -373,6 +376,8 @@ class SynthehicleDataset(VisionDataset):
         # image
         imgs, rots, trans, intrins, centers_img, offsets_img, sizes_img, tids_img, valids_img \
             = self.get_image_data(index, cameras, bbox_cam)
+        if self.gridMask:
+            imgs = torch.stack([gridmask(img) for img in imgs])
         extrinsic = geom.merge_rt(rots, trans.squeeze(-1))  # S 4 4
 
         # bev
@@ -414,6 +419,45 @@ class SynthehicleDataset(VisionDataset):
         }
 
         return item, target
+
+
+def gridmask(img, d1=96, d2=224, rotate=10, ratio=0.6, mode=0, prob=0.6):
+    if np.random.rand() > prob:
+        return img
+
+    h, w = img.shape[1:3]
+    d = np.random.randint(d1, d2)
+    l = int(d * ratio + 0.5)
+
+    mask = np.ones((h, w), np.float32)
+
+    st_h = np.random.randint(d)
+    st_w = np.random.randint(d)
+
+    for i in range(-1, h // d + 1):
+        s = d * i + st_h
+        t = min(s + l, h)
+        if s < h:
+            mask[s:t, :] = 0
+
+    for i in range(-1, w // d + 1):
+        s = d * i + st_w
+        t = min(s + l, w)
+        if s < w:
+            mask[:, s:t] = 0
+
+    if rotate != 0:
+        angle = np.random.uniform(-rotate, rotate)
+        M = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1)
+        mask = cv2.warpAffine(mask, M, (w, h), flags=cv2.INTER_NEAREST, borderValue=1)
+
+    mask = torch.from_numpy(mask).to(img.device)
+    mask = mask.expand_as(img)
+
+    if mode == 1:
+        mask = 1 - mask
+
+    return img * mask
 
 
 if __name__ == '__main__':
