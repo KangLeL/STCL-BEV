@@ -4,7 +4,7 @@
 
 ## Data Preparation
 
-We use [MultiviewX](https://github.com/hou-yz/MultiviewX) and [Wildtrack](https://www.epfl.ch/labs/cvlab/data/data-wildtrack/) in this project.
+We use [MultiviewX](https://github.com/hou-yz/MultiviewX), synthechile and [Wildtrack](https://www.epfl.ch/labs/cvlab/data/data-wildtrack/) in this project.
 
 ## 🚀 Usage
 
