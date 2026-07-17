@@ -156,6 +156,8 @@ class WorldTrackModel(pl.LightningModule):
         self.D, self.DMIN, self.DMAX = depth
         self.conf_threshold = conf_threshold
         self.gating_threshold = gating_threshold
+        self.freeze_backbone = freeze_backbone
+        self._training_freeze_applied = False
         self.task = task
         self.is_vehicle_task = task == 'vehicle'
         if self.is_vehicle_task:
@@ -227,22 +229,29 @@ class WorldTrackModel(pl.LightningModule):
             else:
                 self.load_state_dict(state_dict, strict=True)
 
-        # 2. 冻结特定参数
-        if self.is_vehicle_task and freeze_backbone and max_history > 0:
-            for name, param in self.named_parameters():
-                param.requires_grad = 'new_fusion_temporal' in name
-        elif freeze_backbone:
-            current_param = self.named_parameters()
-            for name, param in current_param:
-                if 'new' in name or 'head' in name:
-                    continue
-                param.requires_grad = False
-
     def _reset_test_tracker(self):
         if self.is_vehicle_task:
             self.test_tracker = MotionTracker(conf_thres=self.conf_threshold)
         else:
             self.test_tracker = JDETracker(conf_thres=self.conf_threshold, gating_threshold=self.gating_threshold)
+
+    def _apply_training_freeze(self):
+        if not self.freeze_backbone or self._training_freeze_applied:
+            return
+        if self.is_vehicle_task and self.model.max_history > 0:
+            for name, param in self.named_parameters():
+                param.requires_grad = 'new_fusion_temporal' in name
+        else:
+            for name, param in self.named_parameters():
+                if 'new' in name or 'head' in name:
+                    continue
+                param.requires_grad = False
+        self._training_freeze_applied = True
+
+    def _unfreeze_all_parameters(self):
+        for param in self.parameters():
+            param.requires_grad = True
+        self._training_freeze_applied = False
 
     def forward(self, item):
         """
@@ -590,6 +599,7 @@ class WorldTrackModel(pl.LightningModule):
 
     def on_test_start(self) -> None:
         self._print_current_log_dir_name()
+        self._unfreeze_all_parameters()
         self._reset_test_tracker()
         self._last_test_sequence_num = None
         self.model.reset()
@@ -659,9 +669,8 @@ class WorldTrackModel(pl.LightningModule):
             with torch.no_grad():
                 flops, params = profile(wrapper, inputs=inputs, verbose=False)
             self.profiled_flops = flops
-            self.profiled_params = params
             print(f"FLOPs: {flops / 1e9:.2f} GFLOPs")
-            print(f"Params: {params / 1e6:.2f} M")
+            print(f"Params: {self.profiled_params / 1e6:.2f} M")
         except Exception as exc:
             print(f"Skipping FLOPs profiling because THOP failed: {exc}")
         finally:
@@ -917,6 +926,7 @@ class WorldTrackModel(pl.LightningModule):
         plt.close(fig)
 
     def configure_optimizers(self):
+        self._apply_training_freeze()
         trainable_params = [p for p in self.parameters() if p.requires_grad]
         optimizer = torch.optim.Adam(trainable_params, lr=self.learning_rate)
         scheduler = torch.optim.lr_scheduler.OneCycleLR(

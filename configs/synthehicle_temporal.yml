@@ -22,7 +22,7 @@ model:
   deformable_dim: 128
   use_Temporal: false
   use_new_deformable: false
-  use_pre_id_feat: false
+  use_pre_id_feat: true
   pretrained_weights: /root/autodl-tmp/hukangle/earlybird/EarlyBird/lightning_logs/version_64/checkpoints/last.ckpt
   strict_load: false
   max_history: 5
@@ -34,4 +34,4 @@ trainer:
   accumulate_grad_batches: 8
   gradient_clip_val: 0.5
   check_val_every_n_epoch: 4
-  log_every_n_steps: 500
+  log_every_n_steps: 100

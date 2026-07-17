@@ -5,24 +5,33 @@ import random
 
 
 class TemporalSampler(Sampler[int]):
-    def __init__(self, data_source: Sized, batch_size: int = 2, accumulate_grad_batches: int = 8) -> None:
+    def __init__(
+            self,
+            data_source: Sized,
+            batch_size: int = 2,
+            accumulate_grad_batches: int = 8,
+            shuffle: bool = False,
+    ) -> None:
         super().__init__(data_source)
         self.data_source = data_source
         self.batch_size = batch_size
         self.accumulate_grad_batches = accumulate_grad_batches
+        self.shuffle = shuffle
 
     def __len__(self) -> int:
         return len(self.data_source)
 
     def __iter__(self) -> Iterator[int]:
         n = len(self.data_source)
-        m = n - (n % (self.batch_size * self.accumulate_grad_batches))
+        chunk_size = max(1, self.batch_size * self.accumulate_grad_batches)
+        # Keep frames consecutive inside each chunk so model-level temporal state can accumulate.
+        chunks = [list(range(start, min(start + chunk_size, n))) for start in range(0, n, chunk_size)]
 
-        idx = torch.arange(m, dtype=torch.long).view(self.batch_size, self.accumulate_grad_batches, -1)
-        idx = idx.transpose(0, 1).permute(*torch.arange(idx.ndim - 1, -1, -1)).flatten().tolist()
-        idx = idx + list(range(m, n))
+        if self.shuffle:
+            random.shuffle(chunks)
 
-        yield from idx
+        for chunk in chunks:
+            yield from chunk
 
 class RandomPairSampler(RandomSampler):
     def __iter__(self) -> Iterator[int]:

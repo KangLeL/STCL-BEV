@@ -226,7 +226,7 @@ class JDETracker:
         detections_xy_prev = as_numpy_xy_list([det.xy_prev for det in detections])
 
         dists = matching.center_distance(strack_pool_xy_prev, detections_xy_prev)
-        matches, u_track, u_detection = matching.linear_assignment(dists, thresh=10)
+        matches, u_track, u_detection = matching.linear_assignment(dists, thresh=5)
 
         for itracked, idet in matches:
             track = strack_pool[itracked]

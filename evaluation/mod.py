@@ -28,6 +28,8 @@ def modMetricsCalculator(res_fpath, gt_fpath):
 
     gtRaw = np.loadtxt(gt_fpath)
     detRaw = np.loadtxt(res_fpath)
+    gtRaw = np.atleast_2d(gtRaw)
+    detRaw = np.empty((0, 3)) if detRaw.size == 0 else np.atleast_2d(detRaw)
     frames = np.unique(detRaw[:, 0]) if detRaw.size else np.zeros(0)
     frame_ctr = 0
     gt_flag = True

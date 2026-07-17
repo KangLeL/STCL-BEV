@@ -149,7 +149,7 @@ def gate_cost_matrix(kf, cost_matrix, tracks, detections, only_position=False):
     return cost_matrix
 
 
-def fuse_motion(kf, cost_matrix, tracks, detections, only_position=True, lambda_=0.4, gating_threshold=40):
+def fuse_motion(kf, cost_matrix, tracks, detections, only_position=True, lambda_=0.2, gating_threshold=40):
     if cost_matrix.size == 0:
         return cost_matrix
 

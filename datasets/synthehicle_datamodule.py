@@ -73,7 +73,8 @@ class SynthehicleDataModule(pl.LightningDataModule):
             batch_size=self.batch_size,
             num_workers=self.num_workers,
             sampler=TemporalSampler(self.data_train, batch_size=self.batch_size,
-                                    accumulate_grad_batches=self.accumulate_grad_batches),
+                                    accumulate_grad_batches=self.accumulate_grad_batches,
+                                    shuffle=True),
             pin_memory=True,
             persistent_workers=self.num_workers > 0,
         )

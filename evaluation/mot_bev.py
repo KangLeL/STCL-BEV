@@ -5,6 +5,8 @@ import numpy as np
 def mot_metrics_pedestrian(tSource, gtSource):
     gt = np.loadtxt(gtSource, delimiter=',')
     t = np.loadtxt(tSource, delimiter=',')
+    gt = np.atleast_2d(gt)
+    t = np.empty((0, 9)) if t.size == 0 else np.atleast_2d(t)
 
     acc = mm.MOTAccumulator()
     for frame in np.unique(gt[:, 0]).astype(int):
